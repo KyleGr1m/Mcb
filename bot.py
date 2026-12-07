@@ -20,7 +20,7 @@ ALLOWED_CHAT_ID = os.getenv("CHAT_ID")
 DB_FILE = "bot_data.db"
 TXT_FILE = "dot_trick.txt"
 
-# --- HEALTH CHECK SERVER (UptimeRobot) ---
+# --- HEALTH CHECK SERVER ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -134,51 +134,31 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     subject, encoding = decode_header(msg["Subject"])[0]
     if isinstance(subject, bytes): subject = subject.decode(encoding if encoding else "utf-8")
     
-    subject_lower = subject.lower()
     body = extract_email_body(msg)
-    
-    logging.info(f"🔎 Found email: {subject}")
-
-    # 1. AUTO-DELETE ON SUCCESS
-    if "successful" in subject_lower or "welcome" in subject_lower or "verified" in subject_lower:
-        msg_id = get_pending_msg(EMAIL_USER)
-        if msg_id:
-            try:
-                await context.bot.delete_message(chat_id=ALLOWED_CHAT_ID, message_id=msg_id)
-                add_verified_email(EMAIL_USER)
-                clear_pending_msg(EMAIL_USER)
-            except Exception as e:
-                logging.error(f"Failed to delete message: {e}")
-        return
-
-    # 2. VERIFICATION LINK
-    # Clean the body of newlines first so the long URL doesn't break
     clean_body = body.replace("\n", "").replace("\r", "")
+    
+    # VERIFICATION LINK
     link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^"\'\s<>]+)', clean_body)
     
     if link_match:
         link = link_match.group(1).replace("&amp;", "&")
-        logging.info(f"🔗 Extracted Link: {link[:50]}...") # Prints to Render logs for debugging
+        logging.info(f"🔗 Extracted Link for {EMAIL_USER}")
         
+        # TWO BUTTONS: Verify (URL) and Verified (Callback)
         keyboard = [
-            [InlineKeyboardButton("Verify✅", url=link)],
-            [InlineKeyboardButton("❌ Delete Message", callback_data="delete_msg")]
+            [InlineKeyboardButton("Verify", url=link)],
+            [InlineKeyboardButton("Verified ✅", callback_data="verified_click")]
         ]
         message_text = f"🔔 <b>New Verify Link!</b>\nFor: <code>{EMAIL_USER}</code>"
         
-        try:
-            sent_msg = await context.bot.send_message(
-                chat_id=ALLOWED_CHAT_ID, text=message_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML" 
-            )
-            save_pending_msg(EMAIL_USER, sent_msg.message_id)
-        except Exception as e:
-            # If Telegram still rejects the link, send it as text
-            logging.error(f"Button error: {e}")
-            fallback_text = f"🔔 <b>New Verify Link (Button Failed)!</b>\nFor: <code>{EMAIL_USER}</code>\n\nLink:\n<code>{link}</code>"
-            await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=fallback_text, parse_mode="HTML")
+        sent_msg = await context.bot.send_message(
+            chat_id=ALLOWED_CHAT_ID, text=message_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML" 
+        )
+        # Save the message ID so we can delete it when you click "Verified"
+        save_pending_msg(EMAIL_USER, sent_msg.message_id)
         return
 
-    # 3. OTP CODE
+    # OTP CODE
     otp_match = re.search(r'\b(\d{6})\b', clean_body)
     if otp_match:
         otp = otp_match.group(1)
@@ -193,7 +173,6 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
         mail.login(EMAIL_USER, EMAIL_PASS)
         mail.select("inbox")
 
-        # Broad search: catches donotreply@register-sc.moonton.com too!
         status, messages = mail.search(None, '(UNSEEN FROM "moonton")')
         
         if status == "OK" and messages[0]:
@@ -211,35 +190,66 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     await update.message.reply_text("🚀 <b>Bot is active.</b>\n\nCommands:\n/status\n/gmails\n/use", parse_mode="HTML")
+    try: await update.message.delete() 
+    except: pass
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     msg = f"<b>Status</b>\nVerified: <code>{count_verified_gmails()}</code>\nUnverified: <code>{count_unverified_gmails()}</code>"
     await update.message.reply_text(msg, parse_mode="HTML")
+    try: await update.message.delete()
+    except: pass
 
 async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     emails = get_unverified_gmails(1) 
+    
     if not emails:
         await update.message.reply_text("⚠️ <b>No more unverified Gmails left in the file.</b>", parse_mode="HTML")
+        try: await update.message.delete() 
+        except: pass
         return
+        
     keyboard = [[InlineKeyboardButton("🗑️ Copied & Delete", callback_data="delete_msg")]]
     await update.message.reply_text(f"<b>New Gmail!</b>\n<code>{html.escape(emails[0])}</code>", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+    try: await update.message.delete()
+    except: pass
 
 async def use_gmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     email_addr = get_verified_gmail()
+    
     if not email_addr:
         await update.message.reply_text("⚠️ <b>No verified Gmails left in the database.</b>", parse_mode="HTML")
+        try: await update.message.delete()
+        except: pass
         return
+        
     keyboard = [[InlineKeyboardButton("Used ✅", callback_data=f"used_{email_addr}")]]
     await update.message.reply_text(f"<b>Verified Gmail:</b> <code>{html.escape(email_addr)}</code>", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+    try: await update.message.delete()
+    except: pass
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer() 
+    
     if query.data == "delete_msg":
         await query.message.delete()
+        
+    elif query.data == "verified_click":
+        # User clicked "Verified" button
+        add_verified_email(EMAIL_USER) # Save to database
+        clear_pending_msg(EMAIL_USER)
+        await query.message.delete()   # Delete the Telegram message
+        
+        # Send a quick silent confirmation
+        await context.bot.send_message(
+            chat_id=ALLOWED_CHAT_ID,
+            text=f"✅ <b>Saved to database:</b> <code>{EMAIL_USER}</code>",
+            parse_mode="HTML"
+        )
+            
     elif query.data.startswith("used_"):
         email_addr = query.data.replace("used_", "")
         remove_verified_email(email_addr)
