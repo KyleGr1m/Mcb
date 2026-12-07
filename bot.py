@@ -5,11 +5,13 @@ import email
 import sqlite3
 import logging
 import html
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from email.header import decode_header
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
-# --- CONFIGURATION ---
+# --- CONFIGURATION (Use Render Environment Variables) ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 EMAIL_USER = os.getenv("EMAIL_USER") 
 EMAIL_PASS = os.getenv("EMAIL_PASS") 
@@ -17,6 +19,23 @@ ALLOWED_CHAT_ID = os.getenv("CHAT_ID")
 
 DB_FILE = "bot_data.db"
 TXT_FILE = "dot_trick.txt"
+
+# --- HEALTH CHECK SERVER (Keeps Render Awake) ---
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"OK")
+        
+    # Suppress logs from the health check to keep Render logs clean
+    def log_message(self, format, *args):
+        pass
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
 
 # --- FILE & DB SETUP ---
 def init_files():
@@ -110,6 +129,10 @@ def extract_email_body(msg):
         for part in msg.walk():
             if part.get_content_type() == "text/plain":
                 return part.get_payload(decode=True).decode(errors="ignore")
+        # Fallback to HTML if plain text is missing
+        for part in msg.walk():
+            if part.get_content_type() == "text/html":
+                return part.get_payload(decode=True).decode(errors="ignore")
     else:
         return msg.get_payload(decode=True).decode(errors="ignore")
     return ""
@@ -138,7 +161,7 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     # 2. VERIFICATION LINK
     link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^\s]+)', body)
     if link_match:
-        link = link_match.group(1)
+        link = link_match.group(1).replace("&amp;", "&") # Clean HTML entities
         keyboard = [
             [InlineKeyboardButton("Verify✅", url=link)],
             [InlineKeyboardButton("❌ Delete Message", callback_data="delete_msg")]
@@ -163,9 +186,7 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
 
 # --- BACKGROUND EMAIL MONITORING ---
 async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
-    # Check if variables are missing to avoid the NoneType error
     if not EMAIL_USER or not EMAIL_PASS:
-        logging.error("🚨 Gmail credentials are missing in Render Environment Variables!")
         return
         
     try:
@@ -251,13 +272,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- MAIN STARTUP ---
 def main():
-    # Check for missing variables BEFORE starting the bot
+    # Check for missing variables
     if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS:
         logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render!")
-        logging.error(f"BOT_TOKEN is {'Set' if BOT_TOKEN else 'MISSING'}")
-        logging.error(f"CHAT_ID is {'Set' if ALLOWED_CHAT_ID else 'MISSING'}")
-        logging.error(f"EMAIL_USER is {'Set' if EMAIL_USER else 'MISSING'}")
-        logging.error(f"EMAIL_PASS is {'Set' if EMAIL_PASS else 'MISSING'}")
         return
 
     init_files()
@@ -272,6 +289,16 @@ def main():
     
     job_queue = application.job_queue
     job_queue.run_repeating(email_monitor, interval=30, first=10)
+    
+    logging.info("Bot started. Polling...")
+    application.run_polling(drop_pending_updates=True) 
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    # Start the health check server in a background thread for UptimeRobot
+    threading.Thread(target=run_health_server, daemon=True).start()
+    # Start the Telegram bot
+    main()(email_monitor, interval=30, first=10)
     
     logging.info("Bot started. Polling...")
     # Added drop_pending_updates to fix the 409 Conflict error on Render restarts
