@@ -28,10 +28,9 @@ def init_files():
     conn.commit()
     conn.close()
 
-    # Create the dot trick file if it doesn't exist
     if not os.path.exists(TXT_FILE):
         with open(TXT_FILE, "w") as f:
-            pass # Creates an empty file
+            pass
 
 def get_unverified_gmails(count=10):
     if not os.path.exists(TXT_FILE):
@@ -39,11 +38,9 @@ def get_unverified_gmails(count=10):
     with open(TXT_FILE, "r") as f:
         lines = [line.strip() for line in f if line.strip()]
     
-    # Get the requested amount and keep the rest
     to_send = lines[:count]
     remaining = lines[count:]
     
-    # Rewrite file with remaining emails (deletes the sent ones)
     with open(TXT_FILE, "w") as f:
         for line in remaining:
             f.write(f"{line}\n")
@@ -205,14 +202,12 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     
-    emails = get_unverified_gmails(1) # Gets 10 emails
+    emails = get_unverified_gmails(10)
     if not emails:
         await update.message.reply_text("⚠️ Your `dot_trick.txt` file is empty or doesn't exist on the server.")
         return
 
-    # Format nicely in a code block for easy copying
     formatted_emails = "\n".join([f"<code>{html.escape(e)}</code>" for e in emails])
-    
     keyboard = [[InlineKeyboardButton("🗑️ Copied & Delete", callback_data="delete_msg")]]
     
     await update.message.reply_text(
@@ -246,11 +241,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     elif query.data.startswith("used_"):
         email_addr = query.data.replace("used_", "")
-        remove_verified_email(email_addr) # Delete from DB
-        await query.message.delete()      # Delete message from Telegram
+        remove_verified_email(email_addr)
+        await query.message.delete()
         await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"🗑️ Marked as used and removed: `{email_addr}`", parse_mode="Markdown")
 
-async def main():
+# --- MAIN STARTUP (FIXED FOR NEWER LIBRARY VERSIONS) ---
+def main():
     init_files()
     
     application = Application.builder().token(BOT_TOKEN).build()
@@ -265,8 +261,9 @@ async def main():
     job_queue.run_repeating(email_monitor, interval=30, first=10)
     
     logging.info("Bot started. Polling...")
-    await application.run_polling()
+    # NOTE: run_polling is now called directly, no asyncio.run needed!
+    application.run_polling()
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(main())
+    main()
