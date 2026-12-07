@@ -20,7 +20,7 @@ ALLOWED_CHAT_ID = os.getenv("CHAT_ID")
 DB_FILE = "bot_data.db"
 TXT_FILE = "dot_trick.txt"
 
-# --- HEALTH CHECK SERVER (Keeps Render Awake) ---
+# --- HEALTH CHECK SERVER (Keeps Render Awake & Fixes UptimeRobot 501) ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -28,7 +28,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"OK")
         
-    # Add this block to fix the UptimeRobot 501 error
     def do_HEAD(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
@@ -142,7 +141,6 @@ def extract_email_body(msg):
     return ""
 
 async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
-async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     msg = email.message_from_bytes(raw_email)
     subject, encoding = decode_header(msg["Subject"])[0]
     if isinstance(subject, bytes):
@@ -163,8 +161,7 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
                 logging.error(f"Failed to delete message: {e}")
         return
 
-    # 2. VERIFICATION LINK
-    # Updated Regex: Stops at quotes, brackets, or spaces to prevent invalid URLs
+    # 2. VERIFICATION LINK (Strict Regex to fix Button_url_invalid)
     link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^"\'\s<>]+)', body)
     if link_match:
         link = link_match.group(1).replace("&amp;", "&")
@@ -176,7 +173,6 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
         message_text = f"🔔 <b>New Verify Link!</b>\nFor: <code>{EMAIL_USER}</code>"
         
         try:
-            # Try sending with the button first
             sent_msg = await context.bot.send_message(
                 chat_id=ALLOWED_CHAT_ID, 
                 text=message_text, 
@@ -185,7 +181,6 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
             )
             save_pending_msg(EMAIL_USER, sent_msg.message_id)
         except Exception as e:
-            # If Telegram rejects the button, send the link as plain text so you don't miss it!
             logging.error(f"Failed to send button, sending text instead: {e}")
             fallback_text = f"🔔 <b>New Verify Link (Button Failed)!</b>\nFor: <code>{EMAIL_USER}</code>\n\nLink:\n<code>{link}</code>"
             await context.bot.send_message(
@@ -201,6 +196,7 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
         otp = otp_match.group(1)
         message_text = f"🔐 <b>New OTP Code</b>\nFor: <code>{EMAIL_USER}</code>\n\nCode: <code>{otp}</code>"
         await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=message_text, parse_mode="HTML")
+
 # --- BACKGROUND EMAIL MONITORING ---
 async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
     if not EMAIL_USER or not EMAIL_PASS:
@@ -211,7 +207,7 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
         mail.login(EMAIL_USER, EMAIL_PASS)
         mail.select("inbox")
 
-        status, messages = mail.search(None, '(UNSEEN)')
+        status, messages = mail.search(None, '(UNSEEN FROM "account@moonton.com")')
         
         if status == "OK" and messages[0]:
             for email_id in messages[0].split():
