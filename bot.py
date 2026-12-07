@@ -11,7 +11,7 @@ from email.header import decode_header
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
-# --- CONFIGURATION (Use Render Environment Variables) ---
+# --- CONFIGURATION ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 EMAIL_USER = os.getenv("EMAIL_USER") 
 EMAIL_PASS = os.getenv("EMAIL_PASS") 
@@ -20,19 +20,17 @@ ALLOWED_CHAT_ID = os.getenv("CHAT_ID")
 DB_FILE = "bot_data.db"
 TXT_FILE = "dot_trick.txt"
 
-# --- HEALTH CHECK SERVER (Keeps Render Awake & Fixes UptimeRobot 501) ---
+# --- HEALTH CHECK SERVER (UptimeRobot) ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
         self.wfile.write(b"OK")
-        
     def do_HEAD(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        
     def log_message(self, format, *args):
         pass
 
@@ -49,31 +47,22 @@ def init_files():
     c.execute('''CREATE TABLE IF NOT EXISTS pending_msgs (email TEXT PRIMARY KEY, message_id INTEGER)''')
     conn.commit()
     conn.close()
-
     if not os.path.exists(TXT_FILE):
         with open(TXT_FILE, "w") as f:
             pass
 
 def get_unverified_gmails(count=1):
-    if not os.path.exists(TXT_FILE):
-        return []
+    if not os.path.exists(TXT_FILE): return []
     with open(TXT_FILE, "r") as f:
         lines = [line.strip() for line in f if line.strip()]
-    
-    to_send = lines[:count]
-    remaining = lines[count:]
-    
+    to_send, remaining = lines[:count], lines[count:]
     with open(TXT_FILE, "w") as f:
-        for line in remaining:
-            f.write(f"{line}\n")
-            
+        for line in remaining: f.write(f"{line}\n")
     return to_send
 
 def count_unverified_gmails():
-    if not os.path.exists(TXT_FILE):
-        return 0
-    with open(TXT_FILE, "r") as f:
-        return len([line for line in f if line.strip()])
+    if not os.path.exists(TXT_FILE): return 0
+    with open(TXT_FILE, "r") as f: return len([line for line in f if line.strip()])
 
 def add_verified_email(email_addr):
     conn = sqlite3.connect(DB_FILE)
@@ -143,12 +132,13 @@ def extract_email_body(msg):
 async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     msg = email.message_from_bytes(raw_email)
     subject, encoding = decode_header(msg["Subject"])[0]
-    if isinstance(subject, bytes):
-        subject = subject.decode(encoding if encoding else "utf-8")
+    if isinstance(subject, bytes): subject = subject.decode(encoding if encoding else "utf-8")
     
     subject_lower = subject.lower()
     body = extract_email_body(msg)
     
+    logging.info(f"🔎 Found email: {subject}")
+
     # 1. AUTO-DELETE ON SUCCESS
     if "successful" in subject_lower or "welcome" in subject_lower or "verified" in subject_lower:
         msg_id = get_pending_msg(EMAIL_USER)
@@ -161,10 +151,14 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
                 logging.error(f"Failed to delete message: {e}")
         return
 
-    # 2. VERIFICATION LINK (Strict Regex to fix Button_url_invalid)
-    link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^"\'\s<>]+)', body)
+    # 2. VERIFICATION LINK
+    # Clean the body of newlines first so the long URL doesn't break
+    clean_body = body.replace("\n", "").replace("\r", "")
+    link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^"\'\s<>]+)', clean_body)
+    
     if link_match:
         link = link_match.group(1).replace("&amp;", "&")
+        logging.info(f"🔗 Extracted Link: {link[:50]}...") # Prints to Render logs for debugging
         
         keyboard = [
             [InlineKeyboardButton("Verify✅", url=link)],
@@ -174,24 +168,18 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
         
         try:
             sent_msg = await context.bot.send_message(
-                chat_id=ALLOWED_CHAT_ID, 
-                text=message_text, 
-                reply_markup=InlineKeyboardMarkup(keyboard), 
-                parse_mode="HTML" 
+                chat_id=ALLOWED_CHAT_ID, text=message_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML" 
             )
             save_pending_msg(EMAIL_USER, sent_msg.message_id)
         except Exception as e:
-            logging.error(f"Failed to send button, sending text instead: {e}")
+            # If Telegram still rejects the link, send it as text
+            logging.error(f"Button error: {e}")
             fallback_text = f"🔔 <b>New Verify Link (Button Failed)!</b>\nFor: <code>{EMAIL_USER}</code>\n\nLink:\n<code>{link}</code>"
-            await context.bot.send_message(
-                chat_id=ALLOWED_CHAT_ID, 
-                text=fallback_text, 
-                parse_mode="HTML"
-            )
+            await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=fallback_text, parse_mode="HTML")
         return
 
     # 3. OTP CODE
-    otp_match = re.search(r'\b(\d{6})\b', body)
+    otp_match = re.search(r'\b(\d{6})\b', clean_body)
     if otp_match:
         otp = otp_match.group(1)
         message_text = f"🔐 <b>New OTP Code</b>\nFor: <code>{EMAIL_USER}</code>\n\nCode: <code>{otp}</code>"
@@ -199,15 +187,14 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
 
 # --- BACKGROUND EMAIL MONITORING ---
 async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
-    if not EMAIL_USER or not EMAIL_PASS:
-        return
-        
+    if not EMAIL_USER or not EMAIL_PASS: return
     try:
         mail = imaplib.IMAP4_SSL("imap.gmail.com")
         mail.login(EMAIL_USER, EMAIL_PASS)
         mail.select("inbox")
 
-        status, messages = mail.search(None, '(UNSEEN FROM "account@moonton.com")')
+        # Broad search: catches donotreply@register-sc.moonton.com too!
+        status, messages = mail.search(None, '(UNSEEN FROM "moonton")')
         
         if status == "OK" and messages[0]:
             for email_id in messages[0].split():
@@ -223,93 +210,55 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
 # --- TELEGRAM BOT HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    await update.message.reply_text(
-        "🚀 <b>Bot is active.</b>\n\nCommands:\n/status\n/gmails\n/use", 
-        parse_mode="HTML"
-    )
+    await update.message.reply_text("🚀 <b>Bot is active.</b>\n\nCommands:\n/status\n/gmails\n/use", parse_mode="HTML")
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    unverified = count_unverified_gmails()
-    verified = count_verified_gmails()
-    
-    msg = (
-        f"<b>Status</b>\n"
-        f"Verified: <code>{verified}</code>\n"
-        f"Unverified: <code>{unverified}</code>"
-    )
+    msg = f"<b>Status</b>\nVerified: <code>{count_verified_gmails()}</code>\nUnverified: <code>{count_unverified_gmails()}</code>"
     await update.message.reply_text(msg, parse_mode="HTML")
 
 async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    
     emails = get_unverified_gmails(1) 
-    
     if not emails:
         await update.message.reply_text("⚠️ <b>No more unverified Gmails left in the file.</b>", parse_mode="HTML")
         return
-
-    email_addr = emails[0]
     keyboard = [[InlineKeyboardButton("🗑️ Copied & Delete", callback_data="delete_msg")]]
-    
-    await update.message.reply_text(
-        f"<b>New Gmail!</b>\n<code>{html.escape(email_addr)}</code>",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="HTML"
-    )
+    await update.message.reply_text(f"<b>New Gmail!</b>\n<code>{html.escape(emails[0])}</code>", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
 async def use_gmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    
     email_addr = get_verified_gmail()
     if not email_addr:
         await update.message.reply_text("⚠️ <b>No verified Gmails left in the database.</b>", parse_mode="HTML")
         return
-
     keyboard = [[InlineKeyboardButton("Used ✅", callback_data=f"used_{email_addr}")]]
-    
-    await update.message.reply_text(
-        f"<b>Verified Gmail:</b> <code>{html.escape(email_addr)}</code>",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="HTML"
-    )
+    await update.message.reply_text(f"<b>Verified Gmail:</b> <code>{html.escape(email_addr)}</code>", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer() 
-    
     if query.data == "delete_msg":
         await query.message.delete()
-        
     elif query.data.startswith("used_"):
         email_addr = query.data.replace("used_", "")
         remove_verified_email(email_addr)
         await query.message.delete()
-        await context.bot.send_message(
-            chat_id=ALLOWED_CHAT_ID, 
-            text=f"🗑️ <b>Marked as used and removed:</b> <code>{html.escape(email_addr)}</code>", 
-            parse_mode="HTML"
-        )
+        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"🗑️ <b>Marked as used and removed:</b> <code>{html.escape(email_addr)}</code>", parse_mode="HTML")
 
 # --- MAIN STARTUP ---
 def main():
     if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS:
         logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render!")
         return
-
     init_files()
-    
     application = Application.builder().token(BOT_TOKEN).build()
-    
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("gmails", get_gmails))
     application.add_handler(CommandHandler("use", use_gmail))
     application.add_handler(CallbackQueryHandler(button_callback)) 
-    
-    job_queue = application.job_queue
-    job_queue.run_repeating(email_monitor, interval=30, first=10)
-    
+    application.job_queue.run_repeating(email_monitor, interval=30, first=10)
     logging.info("Bot started. Polling...")
     application.run_polling(drop_pending_updates=True) 
 
