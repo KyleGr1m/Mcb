@@ -50,7 +50,7 @@ def init_files():
         with open(TXT_FILE, "w") as f:
             pass
 
-def get_unverified_gmails(count=10):
+def get_unverified_gmails(count=1):
     if not os.path.exists(TXT_FILE):
         return []
     with open(TXT_FILE, "r") as f:
@@ -236,7 +236,7 @@ async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton("🗑️ Copied & Delete", callback_data="delete_msg")]]
     
     await update.message.reply_text(
-        f"📧 **Here are your Gmails** (Removed from file):\n\n{formatted_emails}\n\n_Tap an email to copy it._",
+        f"New Gmail!\n\n{formatted_emails}\n\n",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML"
     )
