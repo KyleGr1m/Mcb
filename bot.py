@@ -28,7 +28,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"OK")
         
-    # Suppress logs from the health check to keep Render logs clean
     def log_message(self, format, *args):
         pass
 
@@ -129,7 +128,6 @@ def extract_email_body(msg):
         for part in msg.walk():
             if part.get_content_type() == "text/plain":
                 return part.get_payload(decode=True).decode(errors="ignore")
-        # Fallback to HTML if plain text is missing
         for part in msg.walk():
             if part.get_content_type() == "text/html":
                 return part.get_payload(decode=True).decode(errors="ignore")
@@ -161,18 +159,18 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     # 2. VERIFICATION LINK
     link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^\s]+)', body)
     if link_match:
-        link = link_match.group(1).replace("&amp;", "&") # Clean HTML entities
+        link = link_match.group(1).replace("&amp;", "&")
         keyboard = [
             [InlineKeyboardButton("Verify✅", url=link)],
             [InlineKeyboardButton("❌ Delete Message", callback_data="delete_msg")]
         ]
-        message_text = f"🔔 **New Verify Link!**\nFor: `{EMAIL_USER}`"
+        message_text = f"🔔 <b>New Verify Link!</b>\nFor: <code>{EMAIL_USER}</code>"
         
         sent_msg = await context.bot.send_message(
             chat_id=ALLOWED_CHAT_ID, 
             text=message_text, 
             reply_markup=InlineKeyboardMarkup(keyboard), 
-            parse_mode="Markdown"
+            parse_mode="HTML" # Changed to HTML for clean formatting
         )
         save_pending_msg(EMAIL_USER, sent_msg.message_id)
         return
@@ -181,8 +179,8 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     otp_match = re.search(r'\b(\d{6})\b', body)
     if otp_match:
         otp = otp_match.group(1)
-        message_text = f"🔐 **New OTP Code**\nFor: `{EMAIL_USER}`\n\nCode: `{otp}`"
-        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=message_text, parse_mode="Markdown")
+        message_text = f"🔐 <b>New OTP Code</b>\nFor: <code>{EMAIL_USER}</code>\n\nCode: <code>{otp}</code>"
+        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=message_text, parse_mode="HTML")
 
 # --- BACKGROUND EMAIL MONITORING ---
 async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
@@ -210,7 +208,10 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
 # --- TELEGRAM BOT HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    await update.message.reply_text("🚀 Bot is active.\nCommands:\n/status\n/gmails\n/use")
+    await update.message.reply_text(
+        "🚀 <b>Bot is active.</b>\n\nCommands:\n/status\n/gmails\n/use", 
+        parse_mode="HTML"
+    )
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
@@ -218,25 +219,27 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     verified = count_verified_gmails()
     
     msg = (
-        f"📊 **Status**\n\n"
-        f"📁 Unverified Gmails left in file: `{unverified}`\n"
-        f"✅ Verified Gmails in database: `{verified}`"
+        f"<b>Status</b>\n"
+        f"Verified: <code>{verified}</code>\n"
+        f"Unverified: <code>{unverified}</code>"
     )
-    await update.message.reply_text(msg, parse_mode="Markdown")
+    await update.message.reply_text(msg, parse_mode="HTML")
 
 async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     
-    emails = get_unverified_gmails(10)
+    # Only get 1 email
+    emails = get_unverified_gmails(1) 
+    
     if not emails:
-        await update.message.reply_text("⚠️ Your `dot_trick.txt` file is empty or doesn't exist on the server.")
+        await update.message.reply_text("⚠️ <b>No more unverified Gmails left in the file.</b>", parse_mode="HTML")
         return
 
-    formatted_emails = "\n".join([f"<code>{html.escape(e)}</code>" for e in emails])
+    email_addr = emails[0]
     keyboard = [[InlineKeyboardButton("🗑️ Copied & Delete", callback_data="delete_msg")]]
     
     await update.message.reply_text(
-        f"New Gmail!\n\n{formatted_emails}\n\n",
+        f"<b>New Gmail!</b>\n<code>{html.escape(email_addr)}</code>",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML"
     )
@@ -246,13 +249,13 @@ async def use_gmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     email_addr = get_verified_gmail()
     if not email_addr:
-        await update.message.reply_text("⚠️ No verified Gmails left in the database.")
+        await update.message.reply_text("⚠️ <b>No verified Gmails left in the database.</b>", parse_mode="HTML")
         return
 
     keyboard = [[InlineKeyboardButton("Used ✅", callback_data=f"used_{email_addr}")]]
     
     await update.message.reply_text(
-        f"✅ **Verified Gmail:**\n\n<code>{html.escape(email_addr)}</code>\n\n_Tap to copy._",
+        f"<b>Verified Gmail:</b> <code>{html.escape(email_addr)}</code>",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML"
     )
@@ -268,11 +271,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         email_addr = query.data.replace("used_", "")
         remove_verified_email(email_addr)
         await query.message.delete()
-        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"🗑️ Marked as used and removed: `{email_addr}`", parse_mode="Markdown")
+        await context.bot.send_message(
+            chat_id=ALLOWED_CHAT_ID, 
+            text=f"🗑️ <b>Marked as used and removed:</b> <code>{html.escape(email_addr)}</code>", 
+            parse_mode="HTML"
+        )
 
 # --- MAIN STARTUP ---
 def main():
-    # Check for missing variables
     if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS:
         logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render!")
         return
@@ -282,6 +288,21 @@ def main():
     application = Application.builder().token(BOT_TOKEN).build()
     
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("gmails", get_gmails))
+    application.add_handler(CommandHandler("use", use_gmail))
+    application.add_handler(CallbackQueryHandler(button_callback)) 
+    
+    job_queue = application.job_queue
+    job_queue.run_repeating(email_monitor, interval=30, first=10)
+    
+    logging.info("Bot started. Polling...")
+    application.run_polling(drop_pending_updates=True) 
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    threading.Thread(target=run_health_server, daemon=True).start()
+    main()plication.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("gmails", get_gmails))
     application.add_handler(CommandHandler("use", use_gmail))
