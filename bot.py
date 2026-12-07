@@ -142,6 +142,7 @@ def extract_email_body(msg):
     return ""
 
 async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
+async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
     msg = email.message_from_bytes(raw_email)
     subject, encoding = decode_header(msg["Subject"])[0]
     if isinstance(subject, bytes):
@@ -163,22 +164,35 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # 2. VERIFICATION LINK
-    link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^\s]+)', body)
+    # Updated Regex: Stops at quotes, brackets, or spaces to prevent invalid URLs
+    link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^"\'\s<>]+)', body)
     if link_match:
         link = link_match.group(1).replace("&amp;", "&")
+        
         keyboard = [
             [InlineKeyboardButton("Verify✅", url=link)],
             [InlineKeyboardButton("❌ Delete Message", callback_data="delete_msg")]
         ]
         message_text = f"🔔 <b>New Verify Link!</b>\nFor: <code>{EMAIL_USER}</code>"
         
-        sent_msg = await context.bot.send_message(
-            chat_id=ALLOWED_CHAT_ID, 
-            text=message_text, 
-            reply_markup=InlineKeyboardMarkup(keyboard), 
-            parse_mode="HTML" 
-        )
-        save_pending_msg(EMAIL_USER, sent_msg.message_id)
+        try:
+            # Try sending with the button first
+            sent_msg = await context.bot.send_message(
+                chat_id=ALLOWED_CHAT_ID, 
+                text=message_text, 
+                reply_markup=InlineKeyboardMarkup(keyboard), 
+                parse_mode="HTML" 
+            )
+            save_pending_msg(EMAIL_USER, sent_msg.message_id)
+        except Exception as e:
+            # If Telegram rejects the button, send the link as plain text so you don't miss it!
+            logging.error(f"Failed to send button, sending text instead: {e}")
+            fallback_text = f"🔔 <b>New Verify Link (Button Failed)!</b>\nFor: <code>{EMAIL_USER}</code>\n\nLink:\n<code>{link}</code>"
+            await context.bot.send_message(
+                chat_id=ALLOWED_CHAT_ID, 
+                text=fallback_text, 
+                parse_mode="HTML"
+            )
         return
 
     # 3. OTP CODE
@@ -187,7 +201,6 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
         otp = otp_match.group(1)
         message_text = f"🔐 <b>New OTP Code</b>\nFor: <code>{EMAIL_USER}</code>\n\nCode: <code>{otp}</code>"
         await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=message_text, parse_mode="HTML")
-
 # --- BACKGROUND EMAIL MONITORING ---
 async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
     if not EMAIL_USER or not EMAIL_PASS:
