@@ -198,7 +198,7 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
         mail.login(EMAIL_USER, EMAIL_PASS)
         mail.select("inbox")
 
-        status, messages = mail.search(None, '(UNSEEN FROM "account@moonton.com")')
+        status, messages = mail.search(None, '(UNSEEN)')
         
         if status == "OK" and messages[0]:
             for email_id in messages[0].split():
