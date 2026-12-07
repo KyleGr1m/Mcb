@@ -3,14 +3,13 @@ import re
 import imaplib
 import email
 import sqlite3
-import asyncio
 import logging
 import html
 from email.header import decode_header
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
-# --- CONFIGURATION (Use Render Environment Variables) ---
+# --- CONFIGURATION ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 EMAIL_USER = os.getenv("EMAIL_USER") 
 EMAIL_PASS = os.getenv("EMAIL_PASS") 
@@ -164,6 +163,11 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
 
 # --- BACKGROUND EMAIL MONITORING ---
 async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
+    # Check if variables are missing to avoid the NoneType error
+    if not EMAIL_USER or not EMAIL_PASS:
+        logging.error("🚨 Gmail credentials are missing in Render Environment Variables!")
+        return
+        
     try:
         mail = imaplib.IMAP4_SSL("imap.gmail.com")
         mail.login(EMAIL_USER, EMAIL_PASS)
@@ -185,7 +189,7 @@ async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
 # --- TELEGRAM BOT HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    await update.message.reply_text("🚀 Bot is active.\nCommands:\n/status - Check counts\n/gmails - Get 10 unverified gmails\n/use - Get 1 verified gmail")
+    await update.message.reply_text("🚀 Bot is active.\nCommands:\n/status\n/gmails\n/use")
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
@@ -245,8 +249,17 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.delete()
         await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"🗑️ Marked as used and removed: `{email_addr}`", parse_mode="Markdown")
 
-# --- MAIN STARTUP (FIXED FOR NEWER LIBRARY VERSIONS) ---
+# --- MAIN STARTUP ---
 def main():
+    # Check for missing variables BEFORE starting the bot
+    if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS:
+        logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render!")
+        logging.error(f"BOT_TOKEN is {'Set' if BOT_TOKEN else 'MISSING'}")
+        logging.error(f"CHAT_ID is {'Set' if ALLOWED_CHAT_ID else 'MISSING'}")
+        logging.error(f"EMAIL_USER is {'Set' if EMAIL_USER else 'MISSING'}")
+        logging.error(f"EMAIL_PASS is {'Set' if EMAIL_PASS else 'MISSING'}")
+        return
+
     init_files()
     
     application = Application.builder().token(BOT_TOKEN).build()
@@ -261,8 +274,8 @@ def main():
     job_queue.run_repeating(email_monitor, interval=30, first=10)
     
     logging.info("Bot started. Polling...")
-    # NOTE: run_polling is now called directly, no asyncio.run needed!
-    application.run_polling()
+    # Added drop_pending_updates to fix the 409 Conflict error on Render restarts
+    application.run_polling(drop_pending_updates=True) 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
