@@ -170,7 +170,7 @@ async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
             chat_id=ALLOWED_CHAT_ID, 
             text=message_text, 
             reply_markup=InlineKeyboardMarkup(keyboard), 
-            parse_mode="HTML" # Changed to HTML for clean formatting
+            parse_mode="HTML" 
         )
         save_pending_msg(EMAIL_USER, sent_msg.message_id)
         return
@@ -228,7 +228,6 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     
-    # Only get 1 email
     emails = get_unverified_gmails(1) 
     
     if not emails:
@@ -302,29 +301,4 @@ def main():
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     threading.Thread(target=run_health_server, daemon=True).start()
-    main()plication.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("status", status))
-    application.add_handler(CommandHandler("gmails", get_gmails))
-    application.add_handler(CommandHandler("use", use_gmail))
-    application.add_handler(CallbackQueryHandler(button_callback)) 
-    
-    job_queue = application.job_queue
-    job_queue.run_repeating(email_monitor, interval=30, first=10)
-    
-    logging.info("Bot started. Polling...")
-    application.run_polling(drop_pending_updates=True) 
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    # Start the health check server in a background thread for UptimeRobot
-    threading.Thread(target=run_health_server, daemon=True).start()
-    # Start the Telegram bot
-    main()(email_monitor, interval=30, first=10)
-    
-    logging.info("Bot started. Polling...")
-    # Added drop_pending_updates to fix the 409 Conflict error on Render restarts
-    application.run_polling(drop_pending_updates=True) 
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
     main()
