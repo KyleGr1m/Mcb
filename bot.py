@@ -1,0 +1,272 @@
+import os
+import re
+import imaplib
+import email
+import sqlite3
+import asyncio
+import logging
+import html
+from email.header import decode_header
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+
+# --- CONFIGURATION (Use Render Environment Variables) ---
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+EMAIL_USER = os.getenv("EMAIL_USER") 
+EMAIL_PASS = os.getenv("EMAIL_PASS") 
+ALLOWED_CHAT_ID = os.getenv("CHAT_ID") 
+
+DB_FILE = "bot_data.db"
+TXT_FILE = "dot_trick.txt"
+
+# --- FILE & DB SETUP ---
+def init_files():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS verified (email TEXT PRIMARY KEY)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS pending_msgs (email TEXT PRIMARY KEY, message_id INTEGER)''')
+    conn.commit()
+    conn.close()
+
+    # Create the dot trick file if it doesn't exist
+    if not os.path.exists(TXT_FILE):
+        with open(TXT_FILE, "w") as f:
+            pass # Creates an empty file
+
+def get_unverified_gmails(count=10):
+    if not os.path.exists(TXT_FILE):
+        return []
+    with open(TXT_FILE, "r") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    
+    # Get the requested amount and keep the rest
+    to_send = lines[:count]
+    remaining = lines[count:]
+    
+    # Rewrite file with remaining emails (deletes the sent ones)
+    with open(TXT_FILE, "w") as f:
+        for line in remaining:
+            f.write(f"{line}\n")
+            
+    return to_send
+
+def count_unverified_gmails():
+    if not os.path.exists(TXT_FILE):
+        return 0
+    with open(TXT_FILE, "r") as f:
+        return len([line for line in f if line.strip()])
+
+def add_verified_email(email_addr):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("INSERT OR IGNORE INTO verified (email) VALUES (?)", (email_addr,))
+    conn.commit()
+    conn.close()
+
+def get_verified_gmail():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT email FROM verified LIMIT 1")
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+def remove_verified_email(email_addr):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("DELETE FROM verified WHERE email = ?", (email_addr,))
+    conn.commit()
+    conn.close()
+
+def count_verified_gmails():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM verified")
+    count = c.fetchone()[0]
+    conn.close()
+    return count
+
+def save_pending_msg(email_addr, msg_id):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("INSERT OR REPLACE INTO pending_msgs (email, message_id) VALUES (?, ?)", (email_addr, msg_id))
+    conn.commit()
+    conn.close()
+
+def get_pending_msg(email_addr):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT message_id FROM pending_msgs WHERE email = ?", (email_addr,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+def clear_pending_msg(email_addr):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("DELETE FROM pending_msgs WHERE email = ?", (email_addr,))
+    conn.commit()
+    conn.close()
+
+# --- EMAIL PARSING LOGIC ---
+def extract_email_body(msg):
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain":
+                return part.get_payload(decode=True).decode(errors="ignore")
+    else:
+        return msg.get_payload(decode=True).decode(errors="ignore")
+    return ""
+
+async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
+    msg = email.message_from_bytes(raw_email)
+    subject, encoding = decode_header(msg["Subject"])[0]
+    if isinstance(subject, bytes):
+        subject = subject.decode(encoding if encoding else "utf-8")
+    
+    subject_lower = subject.lower()
+    body = extract_email_body(msg)
+    
+    # 1. AUTO-DELETE ON SUCCESS
+    if "successful" in subject_lower or "welcome" in subject_lower or "verified" in subject_lower:
+        msg_id = get_pending_msg(EMAIL_USER)
+        if msg_id:
+            try:
+                await context.bot.delete_message(chat_id=ALLOWED_CHAT_ID, message_id=msg_id)
+                add_verified_email(EMAIL_USER)
+                clear_pending_msg(EMAIL_USER)
+            except Exception as e:
+                logging.error(f"Failed to delete message: {e}")
+        return
+
+    # 2. VERIFICATION LINK
+    link_match = re.search(r'(https://mtacc\.mobilelegends\.com/v2\.1/inemail/activation\?[^\s]+)', body)
+    if link_match:
+        link = link_match.group(1)
+        keyboard = [
+            [InlineKeyboardButton("Verify✅", url=link)],
+            [InlineKeyboardButton("❌ Delete Message", callback_data="delete_msg")]
+        ]
+        message_text = f"🔔 **New Verify Link!**\nFor: `{EMAIL_USER}`"
+        
+        sent_msg = await context.bot.send_message(
+            chat_id=ALLOWED_CHAT_ID, 
+            text=message_text, 
+            reply_markup=InlineKeyboardMarkup(keyboard), 
+            parse_mode="Markdown"
+        )
+        save_pending_msg(EMAIL_USER, sent_msg.message_id)
+        return
+
+    # 3. OTP CODE
+    otp_match = re.search(r'\b(\d{6})\b', body)
+    if otp_match:
+        otp = otp_match.group(1)
+        message_text = f"🔐 **New OTP Code**\nFor: `{EMAIL_USER}`\n\nCode: `{otp}`"
+        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=message_text, parse_mode="Markdown")
+
+# --- BACKGROUND EMAIL MONITORING ---
+async def email_monitor(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        mail = imaplib.IMAP4_SSL("imap.gmail.com")
+        mail.login(EMAIL_USER, EMAIL_PASS)
+        mail.select("inbox")
+
+        status, messages = mail.search(None, '(UNSEEN FROM "account@moonton.com")')
+        
+        if status == "OK" and messages[0]:
+            for email_id in messages[0].split():
+                status, msg_data = mail.fetch(email_id, "(RFC822)")
+                for response_part in msg_data:
+                    if isinstance(response_part, tuple):
+                        await process_email(response_part[1], context)
+                mail.store(email_id, '+FLAGS', '\\Seen')
+        mail.logout()
+    except Exception as e:
+        logging.error(f"Error checking email: {e}")
+
+# --- TELEGRAM BOT HANDLERS ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
+    await update.message.reply_text("🚀 Bot is active.\nCommands:\n/status - Check counts\n/gmails - Get 10 unverified gmails\n/use - Get 1 verified gmail")
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
+    unverified = count_unverified_gmails()
+    verified = count_verified_gmails()
+    
+    msg = (
+        f"📊 **Status**\n\n"
+        f"📁 Unverified Gmails left in file: `{unverified}`\n"
+        f"✅ Verified Gmails in database: `{verified}`"
+    )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
+    
+    emails = get_unverified_gmails(1) # Gets 10 emails
+    if not emails:
+        await update.message.reply_text("⚠️ Your `dot_trick.txt` file is empty or doesn't exist on the server.")
+        return
+
+    # Format nicely in a code block for easy copying
+    formatted_emails = "\n".join([f"<code>{html.escape(e)}</code>" for e in emails])
+    
+    keyboard = [[InlineKeyboardButton("🗑️ Copied & Delete", callback_data="delete_msg")]]
+    
+    await update.message.reply_text(
+        f"📧 **Here are your Gmails** (Removed from file):\n\n{formatted_emails}\n\n_Tap an email to copy it._",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML"
+    )
+
+async def use_gmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
+    
+    email_addr = get_verified_gmail()
+    if not email_addr:
+        await update.message.reply_text("⚠️ No verified Gmails left in the database.")
+        return
+
+    keyboard = [[InlineKeyboardButton("Used ✅", callback_data=f"used_{email_addr}")]]
+    
+    await update.message.reply_text(
+        f"✅ **Verified Gmail:**\n\n<code>{html.escape(email_addr)}</code>\n\n_Tap to copy._",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML"
+    )
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer() 
+    
+    if query.data == "delete_msg":
+        await query.message.delete()
+        
+    elif query.data.startswith("used_"):
+        email_addr = query.data.replace("used_", "")
+        remove_verified_email(email_addr) # Delete from DB
+        await query.message.delete()      # Delete message from Telegram
+        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"🗑️ Marked as used and removed: `{email_addr}`", parse_mode="Markdown")
+
+async def main():
+    init_files()
+    
+    application = Application.builder().token(BOT_TOKEN).build()
+    
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("gmails", get_gmails))
+    application.add_handler(CommandHandler("use", use_gmail))
+    application.add_handler(CallbackQueryHandler(button_callback)) 
+    
+    job_queue = application.job_queue
+    job_queue.run_repeating(email_monitor, interval=30, first=10)
+    
+    logging.info("Bot started. Polling...")
+    await application.run_polling()
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
