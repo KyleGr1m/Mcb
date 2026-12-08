@@ -25,14 +25,17 @@ db = client['mlbb_bot_database']
 verified_col = db['verified']
 unverified_col = db['unverified']
 
-# --- KEYBOARD LAYOUT ---
-# You can change the text here, but make sure to update the Regex handlers below to match!
+# --- KEYBOARD LAYOUT (NEW LINEUP) ---
 reply_keyboard = [
-    [KeyboardButton("📊 Status"), KeyboardButton("📧 Get Gmail")],
-    [KeyboardButton("✅ Use Gmail"), KeyboardButton("📥 Import")],
-    [KeyboardButton("🛡️ Verify")]
+    [KeyboardButton("📧 Get Gmail"), KeyboardButton("✅ Use Gmail")],
+    [KeyboardButton("📊 Status")],
+    [KeyboardButton("🛡️ Verify")],
+    [KeyboardButton("📥 Import")]
 ]
 MAIN_MENU = ReplyKeyboardMarkup(reply_keyboard, resize_keyboard=True, is_persistent=True)
+
+# List of menu buttons to check against
+MENU_BUTTONS = ["📊 Status", "📧 Get Gmail", "✅ Use Gmail", "🛡️ Verify", "📥 Import"]
 
 # --- HEALTH CHECK SERVER ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -159,7 +162,7 @@ IMPORT_WAIT = 1
 
 async def import_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
-    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to UNVERIFIED database.</b>\n\nType /cancel or click 🛡️ to stop.", parse_mode="HTML")
+    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to UNVERIFIED database.</b>\n\nType /cancel or click any menu button to stop.", parse_mode="HTML")
     try: await update.message.delete()
     except: pass
     return IMPORT_WAIT
@@ -167,6 +170,10 @@ async def import_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def import_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
     
+    if update.message.text and update.message.text in MENU_BUTTONS:
+        await update.message.reply_text("❌ Import cancelled. Please click your button again.")
+        return ConversationHandler.END
+
     text = ""
     if update.message.document:
         doc = update.message.document
@@ -209,7 +216,6 @@ VERIFY_WAIT = 2
 async def verify_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
     
-    # Check if the user typed emails directly after the command
     if context.args:
         text = " ".join(context.args)
         emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', text)
@@ -221,7 +227,7 @@ async def verify_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except: pass
             return ConversationHandler.END
 
-    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to VERIFIED database.</b>\n\nType /cancel or click 📊 to stop.", parse_mode="HTML")
+    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to VERIFIED database.</b>\n\nType /cancel or click any menu button to stop.", parse_mode="HTML")
     try: await update.message.delete()
     except: pass
     return VERIFY_WAIT
@@ -229,6 +235,10 @@ async def verify_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def verify_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
     
+    if update.message.text and update.message.text in MENU_BUTTONS:
+        await update.message.reply_text("❌ Action cancelled. Please click your button again.")
+        return ConversationHandler.END
+
     text = ""
     if update.message.document:
         doc = update.message.document
@@ -268,11 +278,7 @@ async def verify_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- TELEGRAM BOT HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    await update.message.reply_text(
-        "🚀 <b>Bot is active (Cloud Database connected).</b>\nUse the menu below to navigate.", 
-        parse_mode="HTML",
-        reply_markup=MAIN_MENU
-    )
+    await update.message.reply_text("🚀 <b>Bot is active.</b>\nUse the menu below.", parse_mode="HTML", reply_markup=MAIN_MENU)
     try: await update.message.delete() 
     except: pass
 
@@ -287,7 +293,7 @@ async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     emails = get_unverified_gmails(1) 
     if not emails:
-        await update.message.reply_text("⚠️ <b>No more unverified Gmails left in the database.</b>", parse_mode="HTML")
+        await update.message.reply_text("⚠️ <b>No more unverified Gmails left.</b>", parse_mode="HTML")
         try: await update.message.delete() 
         except: pass
         return
@@ -300,7 +306,7 @@ async def use_gmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     email_addr = get_verified_gmail()
     if not email_addr:
-        await update.message.reply_text("⚠️ <b>No verified Gmails left in the database.</b>", parse_mode="HTML")
+        await update.message.reply_text("⚠️ <b>No verified Gmails left.</b>", parse_mode="HTML")
         try: await update.message.delete()
         except: pass
         return
@@ -328,7 +334,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- MAIN STARTUP ---
 def main():
     if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS or not MONGO_URI:
-        logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render! (Check MONGO_URI)")
+        logging.error("🚨 CRITICAL ERROR: Missing Environment Variables!")
         return
         
     application = Application.builder().token(BOT_TOKEN).build()
@@ -338,11 +344,8 @@ def main():
             CommandHandler("import", import_start),
             MessageHandler(filters.Regex("^📥 Import$"), import_start)
         ],
-        states={IMPORT_WAIT: [MessageHandler(filters.TEXT | filters.Document.TXT, import_receive)]},
-        fallbacks=[
-            CommandHandler("cancel", import_cancel),
-            MessageHandler(filters.Regex("^📊 Status$|^🛡️ Verify$"), import_cancel)
-        ]
+        states={IMPORT_WAIT: [MessageHandler(filters.Document.TXT | (filters.TEXT & ~filters.COMMAND), import_receive)]},
+        fallbacks=[CommandHandler("cancel", import_cancel)]
     )
     
     verify_conv = ConversationHandler(
@@ -350,23 +353,18 @@ def main():
             CommandHandler("verify", verify_start),
             MessageHandler(filters.Regex("^🛡️ Verify$"), verify_start)
         ],
-        states={VERIFY_WAIT: [MessageHandler(filters.TEXT | filters.Document.TXT, verify_receive)]},
-        fallbacks=[
-            CommandHandler("cancel", verify_cancel),
-            MessageHandler(filters.Regex("^📊 Status$|^📥 Import$"), verify_cancel)
-        ]
+        states={VERIFY_WAIT: [MessageHandler(filters.Document.TXT | (filters.TEXT & ~filters.COMMAND), verify_receive)]},
+        fallbacks=[CommandHandler("cancel", verify_cancel)]
     )
     
     application.add_handler(import_conv)
     application.add_handler(verify_conv)
     
-    # Text Command Handlers
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("gmails", get_gmails))
     application.add_handler(CommandHandler("use", use_gmail))
     
-    # Button Handlers (Triggers when you tap the bottom keyboard)
     application.add_handler(MessageHandler(filters.Regex("^📊 Status$"), status))
     application.add_handler(MessageHandler(filters.Regex("^📧 Get Gmail$"), get_gmails))
     application.add_handler(MessageHandler(filters.Regex("^✅ Use Gmail$"), use_gmail))
@@ -374,7 +372,7 @@ def main():
     application.add_handler(CallbackQueryHandler(button_callback)) 
     
     application.job_queue.run_repeating(email_monitor, interval=30, first=10)
-    logging.info("Bot started with MongoDB. Polling...")
+    logging.info("Bot started. Polling...")
     application.run_polling(drop_pending_updates=True) 
 
 if __name__ == "__main__":
