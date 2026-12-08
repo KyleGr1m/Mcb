@@ -1,2 +1,4 @@
 python-telegram-bot[job-queue]>=21.7
 python-dotenv==1.0.1
+pymongo
+dnspython
