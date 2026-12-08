@@ -2,7 +2,6 @@ import os
 import re
 import imaplib
 import email
-import sqlite3
 import logging
 import html
 import threading
@@ -11,15 +10,20 @@ from email.header import decode_header
 from email.utils import getaddresses
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, ConversationHandler, MessageHandler, filters
+from pymongo import MongoClient
 
 # --- CONFIGURATION ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 EMAIL_USER = os.getenv("EMAIL_USER") 
 EMAIL_PASS = os.getenv("EMAIL_PASS") 
 ALLOWED_CHAT_ID = os.getenv("CHAT_ID") 
+MONGO_URI = os.getenv("MONGO_URI")
 
-DB_FILE = "bot_data.db"
-TXT_FILE = "dot_trick.txt"
+# --- MONGODB SETUP ---
+client = MongoClient(MONGO_URI)
+db = client['mlbb_bot_database']
+verified_col = db['verified']
+unverified_col = db['unverified']
 
 # --- HEALTH CHECK SERVER ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -40,59 +44,32 @@ def run_health_server():
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
     server.serve_forever()
 
-# --- FILE & DB SETUP ---
-def init_files():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS verified (email TEXT PRIMARY KEY)''')
-    conn.commit()
-    conn.close()
-    if not os.path.exists(TXT_FILE):
-        with open(TXT_FILE, "w") as f:
-            pass
-
+# --- DB FUNCTIONS (MongoDB) ---
 def get_unverified_gmails(count=1):
-    if not os.path.exists(TXT_FILE): return []
-    with open(TXT_FILE, "r") as f:
-        lines = [line.strip() for line in f if line.strip()]
-    to_send, remaining = lines[:count], lines[count:]
-    with open(TXT_FILE, "w") as f:
-        for line in remaining: f.write(f"{line}\n")
-    return to_send
+    # Find 'count' emails
+    items = list(unverified_col.find().limit(count))
+    emails = [item['email'] for item in items]
+    # Delete them immediately so they don't repeat
+    if emails:
+        unverified_col.delete_many({"email": {"$in": emails}})
+    return emails
 
 def count_unverified_gmails():
-    if not os.path.exists(TXT_FILE): return 0
-    with open(TXT_FILE, "r") as f: return len([line for line in f if line.strip()])
+    return unverified_col.count_documents({})
 
 def add_verified_email(email_addr):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO verified (email) VALUES (?)", (email_addr,))
-    conn.commit()
-    conn.close()
+    # Upsert prevents duplicates
+    verified_col.update_one({"email": email_addr}, {"$set": {"email": email_addr}}, upsert=True)
 
 def get_verified_gmail():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT email FROM verified LIMIT 1")
-    row = c.fetchone()
-    conn.close()
-    return row[0] if row else None
+    item = verified_col.find_one()
+    return item['email'] if item else None
 
 def remove_verified_email(email_addr):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("DELETE FROM verified WHERE email = ?", (email_addr,))
-    conn.commit()
-    conn.close()
+    verified_col.delete_one({"email": email_addr})
 
 def count_verified_gmails():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM verified")
-    count = c.fetchone()[0]
-    conn.close()
-    return count
+    return verified_col.count_documents({})
 
 # --- EMAIL PARSING LOGIC ---
 def extract_email_body(msg):
@@ -108,28 +85,18 @@ def extract_email_body(msg):
     return ""
 
 def get_recipient_alias(msg):
-    # 1. Check 'To' header using strict parser (Preserves dot-tricks perfectly)
     to_headers = msg.get_all('To', [])
     if to_headers:
         addresses = getaddresses(to_headers)
         for name, addr in addresses:
             if addr and '@' in addr:
                 return addr.strip()
-
-    # 2. Fallback to 'Delivered-To'
     delivered_headers = msg.get_all('Delivered-To', [])
     if delivered_headers:
         for header in delivered_headers:
             if '@' in header:
                 match = re.search(r'[\w\.-]+@[\w\.-]+', header)
                 if match: return match.group(0)
-
-    # 3. Fallback to X-Forwarded-To
-    forwarded_headers = msg.get_all('X-Forwarded-To', [])
-    if forwarded_headers:
-        for header in forwarded_headers:
-            if '@' in header: return header.strip()
-
     return EMAIL_USER
 
 async def process_email(raw_email, context: ContextTypes.DEFAULT_TYPE):
@@ -186,7 +153,7 @@ IMPORT_WAIT = 1
 
 async def import_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
-    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to UNVERIFIED list.</b>\n\nType /cancel to stop.", parse_mode="HTML")
+    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to UNVERIFIED database.</b>\n\nType /cancel to stop.", parse_mode="HTML")
     try: await update.message.delete()
     except: pass
     return IMPORT_WAIT
@@ -214,26 +181,13 @@ async def import_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ No valid emails found.")
         return IMPORT_WAIT
 
-    existing = set()
-    if os.path.exists(TXT_FILE):
-        with open(TXT_FILE, "r") as f:
-            existing.update(line.strip() for line in f if line.strip())
-            
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT email FROM verified")
-    existing.update(row[0] for row in c.fetchall())
-    conn.close()
-
     added = 0
-    with open(TXT_FILE, "a") as f:
-        for e in emails:
-            if e not in existing:
-                f.write(f"{e}\n")
-                existing.add(e)
-                added += 1
+    for e in emails:
+        # Upsert into unverified
+        unverified_col.update_one({"email": e}, {"$set": {"email": e}}, upsert=True)
+        added += 1
 
-    await update.message.reply_text(f"✅ <b>Successfully imported {added} new Gmails to Unverified list!</b>", parse_mode="HTML")
+    await update.message.reply_text(f"✅ <b>Successfully imported {added} Gmails to Unverified database!</b>", parse_mode="HTML")
     try: await update.message.delete() 
     except: pass
     return ConversationHandler.END
@@ -308,7 +262,7 @@ async def verify_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- TELEGRAM BOT HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    await update.message.reply_text("🚀 <b>Bot is active.</b>\n\nCommands:\n/status\n/gmails\n/use\n/import\n/verify", parse_mode="HTML")
+    await update.message.reply_text("🚀 <b>Bot is active (Cloud Database connected).</b>\n\nCommands:\n/status\n/gmails\n/use\n/import\n/verify", parse_mode="HTML")
     try: await update.message.delete() 
     except: pass
 
@@ -323,7 +277,7 @@ async def get_gmails(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
     emails = get_unverified_gmails(1) 
     if not emails:
-        await update.message.reply_text("⚠️ <b>No more unverified Gmails left in the file.</b>", parse_mode="HTML")
+        await update.message.reply_text("⚠️ <b>No more unverified Gmails left in the database.</b>", parse_mode="HTML")
         try: await update.message.delete() 
         except: pass
         return
@@ -363,10 +317,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- MAIN STARTUP ---
 def main():
-    if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS:
-        logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render!")
+    if not BOT_TOKEN or not ALLOWED_CHAT_ID or not EMAIL_USER or not EMAIL_PASS or not MONGO_URI:
+        logging.error("🚨 CRITICAL ERROR: Missing Environment Variables on Render! (Check MONGO_URI)")
         return
-    init_files()
+        
     application = Application.builder().token(BOT_TOKEN).build()
     
     import_conv = ConversationHandler(
@@ -390,7 +344,7 @@ def main():
     application.add_handler(CallbackQueryHandler(button_callback)) 
     
     application.job_queue.run_repeating(email_monitor, interval=30, first=10)
-    logging.info("Bot started. Polling...")
+    logging.info("Bot started with MongoDB. Polling...")
     application.run_polling(drop_pending_updates=True) 
 
 if __name__ == "__main__":
