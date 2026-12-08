@@ -8,7 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from email.header import decode_header
 from email.utils import getaddresses
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, ConversationHandler, MessageHandler, filters
 from pymongo import MongoClient
 
@@ -24,6 +24,15 @@ client = MongoClient(MONGO_URI)
 db = client['mlbb_bot_database']
 verified_col = db['verified']
 unverified_col = db['unverified']
+
+# --- KEYBOARD LAYOUT ---
+# You can change the text here, but make sure to update the Regex handlers below to match!
+reply_keyboard = [
+    [KeyboardButton("📊 Status"), KeyboardButton("📧 Get Gmail")],
+    [KeyboardButton("✅ Use Gmail"), KeyboardButton("📥 Import")],
+    [KeyboardButton("🛡️ Verify")]
+]
+MAIN_MENU = ReplyKeyboardMarkup(reply_keyboard, resize_keyboard=True, is_persistent=True)
 
 # --- HEALTH CHECK SERVER ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -46,10 +55,8 @@ def run_health_server():
 
 # --- DB FUNCTIONS (MongoDB) ---
 def get_unverified_gmails(count=1):
-    # Find 'count' emails
     items = list(unverified_col.find().limit(count))
     emails = [item['email'] for item in items]
-    # Delete them immediately so they don't repeat
     if emails:
         unverified_col.delete_many({"email": {"$in": emails}})
     return emails
@@ -58,7 +65,6 @@ def count_unverified_gmails():
     return unverified_col.count_documents({})
 
 def add_verified_email(email_addr):
-    # Upsert prevents duplicates
     verified_col.update_one({"email": email_addr}, {"$set": {"email": email_addr}}, upsert=True)
 
 def get_verified_gmail():
@@ -153,7 +159,7 @@ IMPORT_WAIT = 1
 
 async def import_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
-    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to UNVERIFIED database.</b>\n\nType /cancel to stop.", parse_mode="HTML")
+    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to UNVERIFIED database.</b>\n\nType /cancel or click 🛡️ to stop.", parse_mode="HTML")
     try: await update.message.delete()
     except: pass
     return IMPORT_WAIT
@@ -183,17 +189,16 @@ async def import_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     added = 0
     for e in emails:
-        # Upsert into unverified
         unverified_col.update_one({"email": e}, {"$set": {"email": e}}, upsert=True)
         added += 1
 
-    await update.message.reply_text(f"✅ <b>Successfully imported {added} Gmails to Unverified database!</b>", parse_mode="HTML")
+    await update.message.reply_text(f"✅ <b>Successfully imported {added} Gmails to Unverified database!</b>", parse_mode="HTML", reply_markup=MAIN_MENU)
     try: await update.message.delete() 
     except: pass
     return ConversationHandler.END
 
 async def import_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("❌ Import cancelled.")
+    await update.message.reply_text("❌ Import cancelled.", reply_markup=MAIN_MENU)
     try: await update.message.delete()
     except: pass
     return ConversationHandler.END
@@ -204,18 +209,19 @@ VERIFY_WAIT = 2
 async def verify_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return ConversationHandler.END
     
+    # Check if the user typed emails directly after the command
     if context.args:
         text = " ".join(context.args)
         emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', text)
         if emails:
             for e in emails:
                 add_verified_email(e)
-            await update.message.reply_text(f"✅ <b>Successfully saved {len(emails)} Gmails directly to Verified database!</b>", parse_mode="HTML")
+            await update.message.reply_text(f"✅ <b>Successfully saved {len(emails)} Gmails directly to Verified database!</b>", parse_mode="HTML", reply_markup=MAIN_MENU)
             try: await update.message.delete()
             except: pass
             return ConversationHandler.END
 
-    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to VERIFIED database.</b>\n\nType /cancel to stop.", parse_mode="HTML")
+    await update.message.reply_text("📥 <b>Paste your Gmails OR upload a .txt file below to add to VERIFIED database.</b>\n\nType /cancel or click 📊 to stop.", parse_mode="HTML")
     try: await update.message.delete()
     except: pass
     return VERIFY_WAIT
@@ -248,13 +254,13 @@ async def verify_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
         add_verified_email(e)
         added += 1
 
-    await update.message.reply_text(f"✅ <b>Successfully saved {added} Gmails directly to Verified database!</b>", parse_mode="HTML")
+    await update.message.reply_text(f"✅ <b>Successfully saved {added} Gmails directly to Verified database!</b>", parse_mode="HTML", reply_markup=MAIN_MENU)
     try: await update.message.delete() 
     except: pass
     return ConversationHandler.END
 
 async def verify_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("❌ Verification cancelled.")
+    await update.message.reply_text("❌ Verification cancelled.", reply_markup=MAIN_MENU)
     try: await update.message.delete()
     except: pass
     return ConversationHandler.END
@@ -262,7 +268,11 @@ async def verify_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- TELEGRAM BOT HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(update.effective_chat.id) != ALLOWED_CHAT_ID: return
-    await update.message.reply_text("🚀 <b>Bot is active (Cloud Database connected).</b>\n\nCommands:\n/status\n/gmails\n/use\n/import\n/verify", parse_mode="HTML")
+    await update.message.reply_text(
+        "🚀 <b>Bot is active (Cloud Database connected).</b>\nUse the menu below to navigate.", 
+        parse_mode="HTML",
+        reply_markup=MAIN_MENU
+    )
     try: await update.message.delete() 
     except: pass
 
@@ -324,23 +334,43 @@ def main():
     application = Application.builder().token(BOT_TOKEN).build()
     
     import_conv = ConversationHandler(
-        entry_points=[CommandHandler("import", import_start)],
+        entry_points=[
+            CommandHandler("import", import_start),
+            MessageHandler(filters.Regex("^📥 Import$"), import_start)
+        ],
         states={IMPORT_WAIT: [MessageHandler(filters.TEXT | filters.Document.TXT, import_receive)]},
-        fallbacks=[CommandHandler("cancel", import_cancel)]
+        fallbacks=[
+            CommandHandler("cancel", import_cancel),
+            MessageHandler(filters.Regex("^📊 Status$|^🛡️ Verify$"), import_cancel)
+        ]
     )
     
     verify_conv = ConversationHandler(
-        entry_points=[CommandHandler("verify", verify_start)],
+        entry_points=[
+            CommandHandler("verify", verify_start),
+            MessageHandler(filters.Regex("^🛡️ Verify$"), verify_start)
+        ],
         states={VERIFY_WAIT: [MessageHandler(filters.TEXT | filters.Document.TXT, verify_receive)]},
-        fallbacks=[CommandHandler("cancel", verify_cancel)]
+        fallbacks=[
+            CommandHandler("cancel", verify_cancel),
+            MessageHandler(filters.Regex("^📊 Status$|^📥 Import$"), verify_cancel)
+        ]
     )
     
     application.add_handler(import_conv)
     application.add_handler(verify_conv)
+    
+    # Text Command Handlers
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("gmails", get_gmails))
     application.add_handler(CommandHandler("use", use_gmail))
+    
+    # Button Handlers (Triggers when you tap the bottom keyboard)
+    application.add_handler(MessageHandler(filters.Regex("^📊 Status$"), status))
+    application.add_handler(MessageHandler(filters.Regex("^📧 Get Gmail$"), get_gmails))
+    application.add_handler(MessageHandler(filters.Regex("^✅ Use Gmail$"), use_gmail))
+    
     application.add_handler(CallbackQueryHandler(button_callback)) 
     
     application.job_queue.run_repeating(email_monitor, interval=30, first=10)
